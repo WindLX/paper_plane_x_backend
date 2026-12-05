@@ -8,7 +8,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from paper_plane_x_backend.services.pdf_parser import local_mineru
+from paper_plane_x_backend.services.pdf_parser import mineru_tasks
 from paper_plane_x_backend.services.pdf_parser.base import PdfParserError
 from paper_plane_x_backend.services.pdf_parser.local_mineru import LocalMinerUParser
 
@@ -27,77 +27,80 @@ async def test_v1_upload_poll_download_all_pages(tmp_path, monkeypatch, cached):
     pdf = tmp_path / "paper.pdf"
     pdf.write_bytes(b"%PDF-test")
     calls = []
-    upload = {"id": "up-1", "status": "completed", "file": {"id": "file-1"}}
-    job = {
-        "job_id": "job-1",
-        "status": "completed",
-        "files": [
-            {
-                "status": "completed",
-                "output_files": {
-                    "markdown": {"file_id": "md-1"},
-                    "zip": {"file_id": "zip-1"},
-                },
-            }
-        ],
-    }
+    phases = []
+    polls = 0
 
     def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal polls
         calls.append((request.method, request.url.path))
-        if request.url.path == "/v1/uploads":
-            assert json.loads(request.content)["bytes"] == len(pdf.read_bytes())
+        if request.method == "POST" and request.url.path == "/v1/tasks":
+            payload = json.loads(request.content)
+            assert payload["files"][0]["bytes"] == len(pdf.read_bytes())
+            assert payload["page_range"] == "all"
+            assert payload["tier"] == "standard"
+            assert payload["output_formats"] == ["default"]
+            file = {
+                "file_id": "file-1",
+                "status": "pending" if cached else "waiting-file",
+            }
+            if not cached:
+                file["upload"] = {
+                    "url": "/v1/tasks/task-1/uploads/file-1",
+                    "headers": {"X-Upload": "1"},
+                }
             return httpx.Response(
-                200,
-                json=upload
-                if cached
-                else {
-                    "id": "up-1",
-                    "status": "pending",
-                    "upload_url": "/v1/uploads/up-1/content",
-                    "upload_method": "PUT",
-                },
+                202,
+                json={"task_id": "task-1", "status": file["status"], "files": [file]},
             )
         if request.method == "PUT":
             assert request.content == pdf.read_bytes()
+            assert request.headers["X-Upload"] == "1"
             return httpx.Response(200)
-        if request.url.path.endswith("/complete"):
-            return httpx.Response(200, json=upload)
-        if request.method == "POST" and request.url.path == "/v1/parse/jobs":
-            payload = json.loads(request.content)
-            assert payload["files"][0]["page_range"] == "all"
-            assert payload["tier"] == "standard"
-            assert payload["output_formats"] == ["zip"]
+        if request.url.path == "/v1/tasks/task-1":
+            polls += 1
+            if polls == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "task_id": "task-1",
+                        "status": "running",
+                        "files": [{"file_id": "file-1", "status": "running"}],
+                    },
+                )
             return httpx.Response(
-                202,
+                200,
                 json={
-                    "job_id": "job-1",
-                    "status": "queued",
-                    "files": [{"status": "queued"}],
+                    "task_id": "task-1",
+                    "status": "completed",
+                    "files": [
+                        {
+                            "file_id": "file-1",
+                            "status": "completed",
+                            "result_url": "/v1/files/file-1/content",
+                        }
+                    ],
                 },
             )
-        if request.url.path == "/v1/parse/jobs/job-1":
-            return httpx.Response(200, json=job)
-        if request.url.path == "/v1/files/md-1/content":
-            return httpx.Response(200, content=b"# Paper\n![figure](images/fig.png)")
-        if request.url.path == "/v1/files/zip-1/content":
+        if request.url.path == "/v1/files/file-1/content":
             return httpx.Response(200, content=archive_bytes())
         raise AssertionError(str(request.url))
 
     real_client = httpx.AsyncClient
     monkeypatch.setattr(
-        local_mineru.httpx,
+        mineru_tasks.httpx,
         "AsyncClient",
         lambda **kw: real_client(transport=httpx.MockTransport(handle), **kw),
     )
     result = await LocalMinerUParser("http://mineru").parse_pdf(
-        pdf, "paper.md", tmp_path / "out"
+        pdf, "paper.md", tmp_path / "out", progress=phases.append
     )
+    assert phases == ["waiting_for_mineru", "parsing"]
     assert result.md_content.startswith("# Paper")
     assert result.image_paths == [tmp_path / "out/images/fig.png"]
     assert result.image_paths[0].read_bytes() == b"image"
     assert not (tmp_path / "outside.txt").exists()
-    assert (("PUT", "/v1/uploads/up-1/content") in calls) is (not cached)
-    assert ("GET", "/v1/files/md-1/content") not in calls
+    assert (("PUT", "/v1/tasks/task-1/uploads/file-1") in calls) is (not cached)
+    assert ("GET", "/v1/files/file-1/content") in calls
 
 
 @pytest.mark.parametrize("status", ["failed", "partial", "canceled"])
@@ -106,17 +109,14 @@ async def test_job_terminal_errors_are_not_success(tmp_path, monkeypatch, status
     pdf.write_bytes(b"%PDF")
 
     def handle(request):
-        if request.url.path == "/v1/uploads":
-            return httpx.Response(
-                200, json={"id": "up", "status": "completed", "file": {"id": "file"}}
-            )
         return httpx.Response(
             200,
             json={
-                "job_id": "job",
+                "task_id": "task",
                 "status": status,
                 "files": [
                     {
+                        "file_id": "file",
                         "status": "failed",
                         "error": {
                             "code": "parse_error",
@@ -129,7 +129,7 @@ async def test_job_terminal_errors_are_not_success(tmp_path, monkeypatch, status
 
     real_client = httpx.AsyncClient
     monkeypatch.setattr(
-        local_mineru.httpx,
+        mineru_tasks.httpx,
         "AsyncClient",
         lambda **kw: real_client(transport=httpx.MockTransport(handle), **kw),
     )
@@ -147,7 +147,7 @@ async def test_invalid_protocol_and_http_errors(tmp_path, monkeypatch):
         (httpx.Response(200, json={}), "ValidationError"),
     ]:
         monkeypatch.setattr(
-            local_mineru.httpx,
+            mineru_tasks.httpx,
             "AsyncClient",
             lambda **kw: real_client(
                 transport=httpx.MockTransport(lambda req: response), **kw
@@ -181,14 +181,14 @@ async def test_overall_deadline_reports_remote_job_may_still_run(tmp_path, monke
         return httpx.Response(200, json={})
 
     monkeypatch.setattr(
-        local_mineru.asyncio, "timeout", lambda seconds: original_timeout(0.01)
+        mineru_tasks.asyncio, "timeout", lambda seconds: original_timeout(0.01)
     )
     monkeypatch.setattr(
-        local_mineru.httpx,
+        mineru_tasks.httpx,
         "AsyncClient",
         lambda **kw: real_client(transport=httpx.MockTransport(handle), **kw),
     )
-    with pytest.raises(PdfParserError, match="remote job may still be running"):
+    with pytest.raises(PdfParserError, match="remote task may still be running"):
         await LocalMinerUParser("http://mineru").parse_pdf(pdf, "paper.md", tmp_path)
 
 
@@ -203,18 +203,26 @@ async def test_upload_target_must_stay_on_local_service(tmp_path, monkeypatch):
         return httpx.Response(
             200,
             json={
-                "id": "up",
-                "status": "pending",
-                "upload_url": "http://other-service/upload",
-                "upload_method": "PUT",
+                "task_id": "task",
+                "status": "waiting-file",
+                "files": [
+                    {
+                        "file_id": "file",
+                        "status": "waiting-file",
+                        "upload": {
+                            "url": "https://other-service/upload",
+                            "headers": {},
+                        },
+                    }
+                ],
             },
         )
 
     monkeypatch.setattr(
-        local_mineru.httpx,
+        mineru_tasks.httpx,
         "AsyncClient",
         lambda **kw: real_client(transport=httpx.MockTransport(handle), **kw),
     )
-    with pytest.raises(PdfParserError, match="different-origin"):
+    with pytest.raises(PdfParserError, match="untrusted transfer link"):
         await LocalMinerUParser("http://mineru").parse_pdf(pdf, "paper.md", tmp_path)
     assert len(calls) == 1

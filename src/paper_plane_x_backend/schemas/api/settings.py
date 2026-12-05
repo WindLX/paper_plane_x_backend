@@ -1,6 +1,6 @@
 """Settings API schemas."""
 
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -193,17 +193,13 @@ class CloudPdfParserConfigResponse(BaseModel):
 
     model_config = ConfigDict(strict=True, extra="forbid")
 
-    base_url: str = Field(default="https://mineru.net", description="云端 API 基础地址")
+    base_url: str = Field(
+        default="https://mineru.net/api", description="云端 API 基础地址"
+    )
     has_api_key: bool = Field(
         default=False, description="后端是否已配置 api_key（不返回明文）"
     )
-    model_version: str = Field(
-        default="pipeline", description="模型版本: pipeline / vlm / MinerU-HTML"
-    )
-    enable_formula: bool = Field(default=True, description="是否开启公式识别")
-    enable_table: bool = Field(default=True, description="是否开启表格识别")
-    is_ocr: bool = Field(default=False, description="是否启用 OCR")
-    language: str = Field(default="ch", description="文档语言")
+    ocr_mode: Literal["auto", "txt", "ocr"] = Field(default="auto")
 
     @classmethod
     def from_config(
@@ -212,11 +208,7 @@ class CloudPdfParserConfigResponse(BaseModel):
         return cls(
             base_url=config.base_url,
             has_api_key=bool(config.api_key),
-            model_version=config.model_version,
-            enable_formula=config.enable_formula,
-            enable_table=config.enable_table,
-            is_ocr=config.is_ocr,
-            language=config.language,
+            ocr_mode=config.ocr_mode,
         )
 
 
@@ -229,13 +221,7 @@ class CloudPdfParserConfigUpdateRequest(BaseModel):
     base_url: str | None = Field(
         default=None, min_length=1, description="MinerU 云端 API 基础地址"
     )
-    model_version: str | None = Field(
-        default=None, min_length=1, description="模型版本: pipeline / vlm / MinerU-HTML"
-    )
-    enable_formula: bool | None = Field(default=None, description="是否开启公式识别")
-    enable_table: bool | None = Field(default=None, description="是否开启表格识别")
-    is_ocr: bool | None = Field(default=None, description="是否启用 OCR")
-    language: str | None = Field(default=None, min_length=1, description="文档语言")
+    ocr_mode: Literal["auto", "txt", "ocr"] | None = Field(default=None)
 
 
 class PdfParserConfigResponse(BaseModel):

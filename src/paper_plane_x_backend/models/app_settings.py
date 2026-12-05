@@ -6,7 +6,7 @@
 
 from enum import Enum
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -187,15 +187,11 @@ class CloudPdfParserConfig(BaseModel):
 
     api_key: str | None = Field(default=None, description="MinerU 云端 API Token")
     base_url: str = Field(
-        default="https://mineru.net", description="MinerU 云端 API 基础地址"
+        default="https://mineru.net/api", description="MinerU 云端 API 基础地址"
     )
-    model_version: str = Field(
-        default="pipeline", description="模型版本: pipeline / vlm / MinerU-HTML"
+    ocr_mode: Literal["auto", "txt", "ocr"] = Field(
+        default="auto", description="云端 PDF 的 OCR 模式"
     )
-    enable_formula: bool = Field(default=True, description="是否开启公式识别")
-    enable_table: bool = Field(default=True, description="是否开启表格识别")
-    is_ocr: bool = Field(default=False, description="是否启用 OCR")
-    language: str = Field(default="ch", description="文档语言")
 
 
 class PdfParserConfig(BaseModel):

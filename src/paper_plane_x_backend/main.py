@@ -32,6 +32,7 @@ from paper_plane_x_backend.services.data_process_tasks.lifecycle import (
     stop_worker_pool,
 )
 from paper_plane_x_backend.services.database import get_db
+from paper_plane_x_backend.services.pdf_parser.jobs import PdfJobs
 from paper_plane_x_backend.services.project.export_jobs import ProjectExportManager
 from paper_plane_x_backend.services.project.files import get_project_file_manager
 from paper_plane_x_backend.utils.logging import (
@@ -180,6 +181,10 @@ async def lifespan(app: FastAPI):
     export_manager = ProjectExportManager(db, settings.data_dir / "exports")
     await export_manager.start()
     app.state.project_exports = export_manager
+    # 由应用生命周期管理后台解析，而不是由提交 PDF 的 HTTP 请求管理。
+    pdf_jobs = PdfJobs(settings.data_dir / "pdf-tasks")
+    await pdf_jobs.start()
+    app.state.pdf_jobs = pdf_jobs
     logger.info(
         "event=app.startup_completed log_file=%s",
         (
@@ -188,9 +193,12 @@ async def lifespan(app: FastAPI):
             else "disabled"
         ),
     )
-    yield
-    await export_manager.stop()
-    await stop_worker_pool()
+    try:
+        yield
+    finally:
+        await pdf_jobs.stop()
+        await export_manager.stop()
+        await stop_worker_pool()
     logger.info("event=app.shutdown_completed")
 
 

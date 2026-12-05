@@ -238,13 +238,13 @@ class TestSettingsSections:
     def test_get_and_update_pdf_parser_cloud(self, client: TestClient) -> None:
         resp = client.put(
             "/api/v1/settings/pdf-parser/cloud",
-            json={"api_key": "sk-cloud", "model_version": "vlm"},
+            json={"api_key": "sk-cloud", "ocr_mode": "ocr"},
         )
         assert resp.status_code == 200
         updated = resp.json()
         assert updated["type"] == "cloud_mineru"
         assert updated["cloud"]["has_api_key"] is True
-        assert updated["cloud"]["model_version"] == "vlm"
+        assert updated["cloud"]["ocr_mode"] == "ocr"
         # api_key 不回传
         assert "api_key" not in updated["cloud"]
 

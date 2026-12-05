@@ -1,7 +1,8 @@
 """PDF 解析器抽象."""
 
+from collections.abc import Callable
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, Field
 
@@ -38,9 +39,13 @@ class PdfParser(Protocol):
         ...
 
 
+type PdfParseProgress = Callable[[Literal["waiting_for_mineru", "parsing"]], None]
+
+
 class PdfParserError(Exception):
     """PDF 解析器通用异常."""
 
-    def __init__(self, message: str) -> None:
+    def __init__(self, message: str, *, code: str = "parse_failed") -> None:
         super().__init__(message)
         self.message = message
+        self.code = code

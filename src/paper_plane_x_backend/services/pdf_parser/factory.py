@@ -35,11 +35,7 @@ def create_pdf_parser(settings: AppSettings) -> PdfParser:
         return CloudMinerUParser(
             api_key=cloud.api_key,
             base_url=cloud.base_url,
-            model_version=cloud.model_version,
-            enable_formula=cloud.enable_formula,
-            enable_table=cloud.enable_table,
-            is_ocr=cloud.is_ocr,
-            language=cloud.language,
+            ocr_mode=cloud.ocr_mode,
         )
 
     raise PdfParserError(f"Unsupported pdf_parser type: {config.type}")
