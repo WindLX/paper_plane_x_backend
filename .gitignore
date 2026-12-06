@@ -16,3 +16,4 @@ export/
 CLAUDE.md
 
 certs/
+docker-compose.override.yml
