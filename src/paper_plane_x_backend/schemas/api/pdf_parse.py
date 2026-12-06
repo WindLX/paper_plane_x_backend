@@ -1,7 +1,6 @@
 """PDF 解析 API 请求/响应模型."""
 
 from typing import Literal
-from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -39,16 +38,22 @@ type PdfTaskStatus = Literal[
 class PdfTaskError(BaseModel):
     """机器可识别的失败码，以及供调用方显示的原因。"""
 
-    code: str
-    message: str
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    code: str = Field(..., description="机器可读错误码")
+    message: str = Field(..., description="面向调用方的失败原因说明")
 
 
 class PdfTaskReceipt(BaseModel):
     """提交与查询共享的轻量快照；Markdown 和图片另行下载。"""
 
-    task_id: UUID
-    status: PdfTaskStatus
-    output_md_name: str
-    status_url: str
-    result_url: str | None = None
-    error: PdfTaskError | None = None
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    task_id: str = Field(..., description="独立 PDF 解析任务 ID")
+    status: PdfTaskStatus = Field(..., description="当前任务状态")
+    output_md_name: str = Field(..., description="期望生成的 Markdown 文件名")
+    status_url: str = Field(..., description="查询任务状态的相对路径")
+    result_url: str | None = Field(
+        default=None, description="任务完成后的结果下载相对路径"
+    )
+    error: PdfTaskError | None = Field(default=None, description="失败详情")

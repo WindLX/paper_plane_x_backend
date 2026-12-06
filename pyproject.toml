@@ -1,6 +1,6 @@
 [project]
 name = "paper-plane-x-backend"
-version = "0.2.4"
+version = "0.3.0"
 description = "AI Agent-powered research survey workflow system"
 readme = "README.md"
 license = "AGPL-3.0-or-later"
@@ -19,6 +19,8 @@ dependencies = [
     "defusedxml>=0.7.1",
     "markdown-it-py>=3.0.0",
     "tinycss2>=1.5.1",
+    "anyio>=4",
+    "typer>=0.15.0",
 ]
 
 [dependency-groups]
@@ -35,6 +37,7 @@ dev = [
 [project.scripts]
 app = "paper_plane_x_backend.main:run"
 debug = "paper_plane_x_backend.main:debug"
+ppx-backup = "paper_plane_x_backend.services.backup.cli:app"
 
 [build-system]
 requires = ["hatchling"]

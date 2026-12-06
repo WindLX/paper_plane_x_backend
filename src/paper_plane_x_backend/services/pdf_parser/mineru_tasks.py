@@ -11,6 +11,7 @@ from typing import Literal, cast
 from urllib.parse import quote, unquote, urlparse
 
 import httpx
+from anyio.to_thread import run_sync
 from pydantic import BaseModel, ValidationError
 
 from paper_plane_x_backend.services.pdf_parser.base import (
@@ -27,28 +28,26 @@ _MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
 _HTML_IMAGE_RE = re.compile(r"<img[^>]+src=[\"']([^\"']+)[\"'][^>]*>", re.IGNORECASE)
 
 
-class TaskUpload(BaseModel):
+class _TaskUpload(BaseModel):
     url: str
     headers: dict[str, str]
 
 
-class TaskError(BaseModel):
+class _TaskError(BaseModel):
     code: str
 
 
-class TaskFile(BaseModel):
+class _TaskFile(BaseModel):
     file_id: str
     status: Literal[
         "waiting-file", "pending", "running", "completed", "failed", "canceled"
     ]
-    upload: TaskUpload | None = None
+    upload: _TaskUpload | None = None
     result_url: str | None = None
-    error: TaskError | None = None
+    error: _TaskError | None = None
 
 
-class TaskResponse(BaseModel):
-    """提交和查询使用同一组字段；批次状态与单文件结果分别检查。"""
-
+class _TaskResponse(BaseModel):
     task_id: str
     status: Literal[
         "waiting-file",
@@ -59,7 +58,7 @@ class TaskResponse(BaseModel):
         "failed",
         "canceled",
     ]
-    files: list[TaskFile]
+    files: list[_TaskFile]
 
 
 def _extract_referenced_image_names(md_content: str) -> set[str]:
@@ -69,11 +68,7 @@ def _extract_referenced_image_names(md_content: str) -> set[str]:
     )
     references: set[str] = set()
     for raw_ref in raw_refs:
-        ref = raw_ref.strip()
-        # Markdown 链接可能附带 title（如 `images/a.png "fig"`），只取路径部分。
-        if " " in ref:
-            ref = ref.split(" ", 1)[0]
-        ref = ref.strip("<>'\"")
+        ref = raw_ref.strip().split(" ", 1)[0].strip("<>'\"")
         name = Path(unquote(urlparse(ref).path)).name
         if name:
             references.add(name)
@@ -98,7 +93,7 @@ class MinerUTasksParser:
         )
 
     def _transfer_link(self, url: str) -> tuple[httpx.URL, dict[str, str]]:
-        """校验上传/下载链接安全性：本地限同源，云端允许外部 HTTPS 签名链接但不转发 Token。"""
+        """校验上传/下载链接：同源附带鉴权头；跨源不转发 Token 且仅允许云端 HTTPS 链接。"""
         base = httpx.URL(self.base_url)
         target = httpx.URL(self.base_url + "/").join(url)
         same_origin = (target.scheme, target.host, target.port) == (
@@ -113,13 +108,8 @@ class MinerUTasksParser:
         return target, self._auth_headers if same_origin else {}
 
     async def _submit_and_upload(
-        self,
-        client: httpx.AsyncClient,
-        file_path: Path,
-        file_bytes: bytes,
-    ) -> TaskResponse:
-        """向 MinerU 提交单文件解析任务；未命中缓存时上传原始 PDF 字节。"""
-        digest = hashlib.sha256(file_bytes).hexdigest()
+        self, client: httpx.AsyncClient, file_path: Path, file_bytes: bytes
+    ) -> _TaskResponse:
         response = await client.post(
             f"{self.base_url}/v1/tasks",
             headers=self._auth_headers,
@@ -128,7 +118,7 @@ class MinerUTasksParser:
                     {
                         "file_name": file_path.name,
                         "bytes": len(file_bytes),
-                        "sha256sum": digest,
+                        "sha256sum": hashlib.sha256(file_bytes).hexdigest(),
                     }
                 ],
                 "tier": "standard",
@@ -138,19 +128,18 @@ class MinerUTasksParser:
             },
         )
         response.raise_for_status()
-        task = TaskResponse.model_validate(response.json())
+        task = _TaskResponse.model_validate(response.json())
         if len(task.files) != 1:
             raise PdfParserError("MinerU task did not return exactly one file")
         logger.info("event=mineru.task_submitted task_id=%s", task.task_id)
 
         file_item = task.files[0]
-        # 缓存命中时不会返回 upload；waiting-file 且有 upload 时需先 PUT 字节再进入排队。
         if file_item.status == "waiting-file" and file_item.upload is not None:
             target, auth = self._transfer_link(file_item.upload.url)
             headers = {
-                key: value
-                for key, value in file_item.upload.headers.items()
-                if key.lower() != "authorization"
+                k: v
+                for k, v in file_item.upload.headers.items()
+                if k.lower() != "authorization"
             }
             upload_resp = await client.put(
                 target, content=file_bytes, headers=headers | auth
@@ -161,10 +150,9 @@ class MinerUTasksParser:
     async def _poll_until_done(
         self,
         client: httpx.AsyncClient,
-        task: TaskResponse,
+        task: _TaskResponse,
         progress: PdfParseProgress | None,
     ) -> str:
-        """轮询任务直到进入终态，校验 task_id/file_id 归属后返回结果 ZIP 下载链接。"""
         task_id = task.task_id
         file_id = task.files[0].file_id
         task_url = f"{self.base_url}/v1/tasks/{quote(task_id, safe='')}"
@@ -175,9 +163,8 @@ class MinerUTasksParser:
             await asyncio.sleep(_POLL_INTERVAL_SECONDS)
             response = await client.get(task_url, headers=self._auth_headers)
             response.raise_for_status()
-            task = TaskResponse.model_validate(response.json())
+            task = _TaskResponse.model_validate(response.json())
 
-        # 结果必须与提交回执中的 task_id 和 file_id 一致。
         if (
             task.task_id != task_id
             or len(task.files) != 1
@@ -210,11 +197,9 @@ class MinerUTasksParser:
         """执行完整的 MinerU 任务生命周期并保存 Markdown 与引用图片。"""
         if not file_path.is_file():
             raise PdfParserError(f"File not found: {file_path}")
-        file_bytes = await asyncio.to_thread(file_path.read_bytes)
+        file_bytes = await run_sync(file_path.read_bytes)
 
-        submitted = False
         try:
-            # 总时限覆盖冷启动、上传、排队、解析与下载；单次 HTTP 超时处理无响应连接。
             async with (
                 asyncio.timeout(_TOTAL_TIMEOUT_SECONDS),
                 httpx.AsyncClient(timeout=httpx.Timeout(600, connect=15)) as client,
@@ -222,12 +207,11 @@ class MinerUTasksParser:
                 if progress:
                     progress("waiting_for_mineru")
                 task = await self._submit_and_upload(client, file_path, file_bytes)
-                submitted = True
                 result_url = await self._poll_until_done(client, task, progress)
                 target, auth = self._transfer_link(result_url)
                 archive_resp = await client.get(target, headers=auth)
                 archive_resp.raise_for_status()
-                return await asyncio.to_thread(
+                return await run_sync(
                     self._save_artifacts,
                     archive_resp.content,
                     output_md_name,
@@ -238,20 +222,14 @@ class MinerUTasksParser:
                 f"MinerU parsing exceeded {_TOTAL_TIMEOUT_SECONDS} seconds; the remote task may still be running",
                 code="upstream_deadline",
             ) from exc
-        except httpx.HTTPStatusError as exc:
-            # 仅在提交阶段遇到网关不可用时映射为 upstream_unavailable，便于区分上游宕机与任务期错误。
-            code = (
-                "upstream_unavailable"
-                if not submitted and exc.response.status_code in {502, 503, 504}
-                else "upstream_http_error"
-            )
-            raise PdfParserError(
-                f"MinerU Tasks API or artifact transfer returned HTTP {exc.response.status_code}",
-                code=code,
-            ) from exc
         except httpx.TimeoutException as exc:
             raise PdfParserError(
                 "Timed out communicating with MinerU", code="upstream_timeout"
+            ) from exc
+        except httpx.HTTPStatusError as exc:
+            raise PdfParserError(
+                f"MinerU returned HTTP {exc.response.status_code}",
+                code="upstream_http_error",
             ) from exc
         except (
             httpx.RequestError,
@@ -267,7 +245,7 @@ class MinerUTasksParser:
     def _save_artifacts(
         self, archive_bytes: bytes, output_md_name: str, save_dir: Path
     ) -> PdfParseResult:
-        """从结果 ZIP 提取 markdown.md 及其中引用的图片，并清理目录中多余图片。"""
+        """从结果 ZIP 提取 markdown.md 及其中引用的图片。"""
         if Path(output_md_name).name != output_md_name:
             raise PdfParserError("Markdown filename must not include a directory")
         save_dir.mkdir(parents=True, exist_ok=True)
@@ -280,13 +258,14 @@ class MinerUTasksParser:
             except KeyError as exc:
                 raise PdfParserError("MinerU archive is missing markdown.md") from exc
 
+            by_name: dict[str, list[zipfile.ZipInfo]] = {}
+            for item in archive.infolist():
+                if not item.is_dir():
+                    by_name.setdefault(Path(item.filename).name, []).append(item)
+
             referenced = _extract_referenced_image_names(md_content)
             for name in referenced:
-                matches = [
-                    item
-                    for item in archive.infolist()
-                    if not item.is_dir() and Path(item.filename).name == name
-                ]
+                matches = by_name.get(name, [])
                 if len(matches) != 1:
                     raise PdfParserError(
                         f"MinerU archive has missing or ambiguous image: {name}"
@@ -294,19 +273,9 @@ class MinerUTasksParser:
                 (image_dir / name).write_bytes(archive.read(matches[0]))
 
         (save_dir / output_md_name).write_text(md_content, encoding="utf-8")
-
-        # 若 save_dir 复用了旧目录，清理不再被引用的残留图片。
-        removed_count = 0
         for candidate in image_dir.iterdir():
             if candidate.is_file() and candidate.name not in referenced:
                 candidate.unlink(missing_ok=True)
-                removed_count += 1
-        if removed_count:
-            logger.info(
-                "event=mineru.images_pruned removed_count=%s image_dir=%s",
-                removed_count,
-                image_dir,
-            )
 
         image_paths = [
             image_dir / name

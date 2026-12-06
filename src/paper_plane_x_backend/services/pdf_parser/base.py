@@ -16,6 +16,9 @@ class PdfParseResult(BaseModel):
     )
 
 
+type PdfParseProgress = Callable[[Literal["waiting_for_mineru", "parsing"]], None]
+
+
 @runtime_checkable
 class PdfParser(Protocol):
     """PDF-to-Markdown 解析器协议.
@@ -24,7 +27,12 @@ class PdfParser(Protocol):
     """
 
     async def parse_pdf(
-        self, file_path: Path, output_md_name: str, save_dir: Path
+        self,
+        file_path: Path,
+        output_md_name: str,
+        save_dir: Path,
+        *,
+        progress: PdfParseProgress | None = None,
     ) -> PdfParseResult:
         """解析单个 PDF 文件.
 
@@ -32,14 +40,12 @@ class PdfParser(Protocol):
             file_path: 本地 PDF 文件路径。
             output_md_name: 期望生成的 markdown 文件名。
             save_dir: 解析产物保存目录（实现类可在此目录下创建 images/ 等子目录）。
+            progress: 可选的阶段回调（waiting_for_mineru / parsing）。
 
         Returns:
             PdfParseResult: Markdown 内容与引用到的图片路径。
         """
         ...
-
-
-type PdfParseProgress = Callable[[Literal["waiting_for_mineru", "parsing"]], None]
 
 
 class PdfParserError(Exception):

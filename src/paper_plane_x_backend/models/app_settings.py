@@ -255,6 +255,24 @@ class PandocConfig(BaseModel):
     )
 
 
+class WebDavBackupConfig(BaseModel):
+    """WebDAV 备份连接配置。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str = Field(default="", description="WebDAV 目标目录 HTTPS 地址")
+    username: str = Field(default="", description="WebDAV 账号用户名")
+    password: str | None = Field(
+        default=None, description="WebDAV 账号密码（API 响应不返回明文）"
+    )
+    concurrency: int = Field(
+        default=3,
+        ge=1,
+        le=8,
+        description="WebDAV 增量文件上传并发数（1-8）",
+    )
+
+
 class AppSettings(BaseModel):
     """应用动态配置.
 
@@ -283,3 +301,6 @@ class AppSettings(BaseModel):
 
     # Pandoc 转换服务配置
     pandoc: PandocConfig = Field(default_factory=PandocConfig)
+
+    # WebDAV 备份配置
+    backup: WebDavBackupConfig = Field(default_factory=WebDavBackupConfig)

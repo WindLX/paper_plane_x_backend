@@ -1152,9 +1152,10 @@ wheels = [
 
 [[package]]
 name = "paper-plane-x-backend"
-version = "0.2.4"
+version = "0.3.0"
 source = { editable = "." }
 dependencies = [
+    { name = "anyio" },
     { name = "defusedxml" },
     { name = "fastapi", extra = ["standard"] },
     { name = "httpx" },
@@ -1166,6 +1167,7 @@ dependencies = [
     { name = "pydantic-settings" },
     { name = "rtoml" },
     { name = "tinycss2" },
+    { name = "typer" },
     { name = "uvicorn" },
 ]
 
@@ -1182,6 +1184,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "anyio", specifier = ">=4" },
     { name = "defusedxml", specifier = ">=0.7.1" },
     { name = "fastapi", extras = ["standard"], specifier = ">=0.136.1" },
     { name = "httpx", specifier = ">=0.28.1" },
@@ -1193,6 +1196,7 @@ requires-dist = [
     { name = "pydantic-settings", specifier = ">=2.14.0" },
     { name = "rtoml", specifier = ">=0.13.0" },
     { name = "tinycss2", specifier = ">=1.5.1" },
+    { name = "typer", specifier = ">=0.15.0" },
     { name = "uvicorn", specifier = ">=0.46.0" },
 ]
 

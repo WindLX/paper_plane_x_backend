@@ -1,10 +1,12 @@
-"""Data Process Task WebSocket 状态广播管理器."""
+"""WebSocket 状态广播管理器（统一推送任务、项目导出与备份进度）."""
 
 import asyncio
 import logging
 from typing import Any
 
+from paper_plane_x_backend.schemas.api.backup import BackupJob
 from paper_plane_x_backend.schemas.api.data_process import DataProcessTaskResponse
+from paper_plane_x_backend.schemas.api.project_exports import ProjectExportJob
 from paper_plane_x_backend.services.data_process_tasks.models import (
     DataProcessTaskState,
 )
@@ -13,7 +15,7 @@ logger = logging.getLogger(__name__)
 
 
 class DataProcessTaskWebSocketManager:
-    """管理 data-process WebSocket 连接并广播任务状态变更."""
+    """管理 WebSocket 连接并向前端广播实时状态变更."""
 
     _instance: "DataProcessTaskWebSocketManager | None" = None
     _lock: asyncio.Lock = asyncio.Lock()
@@ -42,20 +44,64 @@ class DataProcessTaskWebSocketManager:
             len(self._connections),
         )
 
-    async def broadcast_task_update(self, state: DataProcessTaskState) -> None:
-        """向所有连接的客户端广播任务状态变更."""
+    async def _broadcast(self, payload: dict[str, Any]) -> None:
         if not self._connections:
             return
 
-        payload = self._build_payload(state)
         dead: list[Any] = []
-        for ws in self._connections:
+        for ws in list(self._connections):
             try:
                 await ws.send_json(payload)
             except Exception:
                 dead.append(ws)
         for ws in dead:
             self._connections.discard(ws)
+
+    def _schedule(
+        self, loop: asyncio.AbstractEventLoop | None, payload: dict[str, Any]
+    ) -> None:
+        if not self._connections:
+            return
+        if loop is None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+        if loop.is_closed():
+            return
+        loop.call_soon_threadsafe(lambda: asyncio.create_task(self._broadcast(payload)))
+
+    async def broadcast_task_update(self, state: DataProcessTaskState) -> None:
+        """向所有连接的客户端广播 data-process 任务状态变更."""
+        await self._broadcast(self._build_payload(state))
+
+    def schedule_backup_update(
+        self,
+        job: BackupJob,
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> None:
+        """线程安全地广播备份任务进度与状态变更."""
+        self._schedule(
+            loop,
+            {
+                "type": "backup_update",
+                "backup": job.model_dump(mode="json"),
+            },
+        )
+
+    def schedule_export_update(
+        self,
+        job: ProjectExportJob,
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> None:
+        """线程安全地广播项目导出任务进度与状态变更."""
+        self._schedule(
+            loop,
+            {
+                "type": "export_update",
+                "export": job.model_dump(mode="json"),
+            },
+        )
 
     @staticmethod
     def _build_payload(state: DataProcessTaskState) -> dict[str, Any]:

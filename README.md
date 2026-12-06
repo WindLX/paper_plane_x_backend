@@ -191,16 +191,31 @@ done
 
 默认数据目录是 `./data`：
 
-| 路径                | 内容                          |
-| ------------------- | ----------------------------- |
-| `app.db`            | SQLite 数据库                 |
-| `app_settings.toml` | 运行时设置与密钥              |
-| `papers/`           | PDF 解析结果、Markdown 和图片 |
-| `projects/`         | 项目文件沙箱                  |
-| `logs/`             | 后端日志与轮转文件            |
-| `console/`          | 可选 Web 控制台构建产物       |
+| 路径                 | 内容                                        |
+| -------------------- | ------------------------------------------- |
+| `app.db`             | SQLite 数据库                               |
+| `app_settings.toml`  | 运行时设置与密钥（含 WebDAV 备份配置）      |
+| `papers/`            | PDF 解析结果、Markdown 和图片               |
+| `projects/`          | 项目文件沙箱                                |
+| `.backup-index.json` | 增量备份本地文件哈希缓存（可删，自动重建）  |
+| `logs/`              | 后端日志与轮转文件                          |
+| `console/`           | 可选 Web 控制台构建产物                     |
 
-生产部署至少应备份数据库、`app_settings.toml`、`papers/` 和 `projects/`。数据目录可能包含论文原文、模型密钥和研究内容，应限制文件权限并避免公开挂载。
+在 Web Console 的 **Settings → WebDAV 备份** 填写 HTTPS WebDAV 目录、账号、密码和上传并发数（`1–8`，默认 `3`），保存后点击 **立即备份**。备份采用**按实体分包 + 轻量快照**的增量方案：
+
+- `papers/<paper_id>-<hash16>.tar` 与 `projects/<project_id>-<hash16>.tar` 按内容哈希增量去重上传；
+- `snapshots/ppx-<UTC>-<8hex>.tar.gz` 仅包含一致性 `app.db`、`app_settings.toml` 与 `manifest.json`，完成后可在 Settings 页面直接下载。
+
+采集期间通过写闸门短暂暂缓写入（使用 SQLite Backup API 与硬链接），采集完成后即恢复正常写入；上传阶段可通过 WebSocket 实时查看进度，也支持随时点击 **取消备份**。日志、控制台构建产物、项目导出缓存、独立 PDF 解析临时目录和 `.backup-index.json` 不进入备份；运行时设置包含模型、解析服务与 WebDAV 凭据，需妥善保护归档及 WebDAV 目录。
+
+离线恢复使用随后端提供的 `ppx-backup` CLI（恢复前先停止后端，目标目录须为空或不存在）：
+
+```bash
+uv run ppx-backup list
+uv run ppx-backup restore --latest --target ./data-restored --concurrency 4
+```
+
+网页备份适用于单个 PPX 后端独占数据目录的部署。PPX 不内建管理员鉴权，请仅在可信网络或已鉴权的反向代理后开放 Settings 与备份接口。完整设计见顶层 [`docs/webdav-backup-design.md`](https://github.com/WindLX/paper_plane_x/blob/main/docs/webdav-backup-design.md)。
 
 ## API 概览
 
@@ -216,6 +231,7 @@ done
 | Librarian     | `/librarian`           | 搜索、矩阵、deep dive、query builder     |
 | Data Process  | `/data-process`        | 后台任务查询与取消                       |
 | Settings      | `/settings`            | Provider、Agent、Parser、Pandoc 等设置   |
+| WebDAV Backup | `/settings/backup`     | 配置、启动、取消、状态、快照列表与下载    |
 | Agent Traces  | `/agent-traces`        | Agent 调用记录与查询                     |
 | PDF Parse     | `/parse`               | 独立 PDF 转 Markdown API                 |
 

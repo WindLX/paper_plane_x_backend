@@ -271,9 +271,10 @@ ppx files list --dir /
 常见运行时文件：
 
 - `data/app.db`
+- `data/app_settings.toml`
 - `data/papers/`
-- `data/project_files/`
-- `data/backups/`
+- `data/projects/`
+- `data/.backup-index.json`（WebDAV 增量备份本地哈希缓存）
 - `data/logs/`
 - `data/console/`
 

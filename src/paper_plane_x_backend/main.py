@@ -5,13 +5,15 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.templating import Jinja2Templates
 
+from paper_plane_x_backend.api.dependencies import require_write_gate
 from paper_plane_x_backend.api.routers import (
     agent_traces,
+    backup,
     data_process,
     data_process_ws,
     librarian,
@@ -27,14 +29,22 @@ from paper_plane_x_backend.api.routers import (
 )
 from paper_plane_x_backend.config import settings
 from paper_plane_x_backend.services import init_database
+from paper_plane_x_backend.services.backup.manager import (
+    BackupManager,
+    init_backup_manager,
+)
 from paper_plane_x_backend.services.data_process_tasks.lifecycle import (
     start_worker_pool,
     stop_worker_pool,
 )
 from paper_plane_x_backend.services.database import get_db
-from paper_plane_x_backend.services.pdf_parser.jobs import PdfJobs
-from paper_plane_x_backend.services.project.export_jobs import ProjectExportManager
+from paper_plane_x_backend.services.pdf_parser.jobs import PdfJobs, init_pdf_jobs
+from paper_plane_x_backend.services.project.export_jobs import (
+    ProjectExportManager,
+    init_project_export_manager,
+)
 from paper_plane_x_backend.services.project.files import get_project_file_manager
+from paper_plane_x_backend.services.write_gate import write_gate
 from paper_plane_x_backend.utils.logging import (
     get_active_log_file_path,
     setup_logging,
@@ -61,18 +71,23 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# 注册路由
-app.include_router(paper.router, prefix="/api/v1")
-app.include_router(project.router, prefix="/api/v1")
-app.include_router(project_exports.router, prefix="/api/v1")
-app.include_router(project_workbench.router, prefix="/api/v1")
-app.include_router(agent_traces.router, prefix="/api/v1")
-app.include_router(librarian.router, prefix="/api/v1")
-app.include_router(data_process.router, prefix="/api/v1")
-app.include_router(settings_router.router, prefix="/api/v1")
+# 注册 HTTP 路由（统一挂载写屏障依赖，在备份快照采集窗口内拒绝写请求）
+_WRITE_GATE_DEPS = [Depends(require_write_gate)]
+for _http_router in (
+    paper.router,
+    project.router,
+    project_exports.router,
+    project_workbench.router,
+    agent_traces.router,
+    librarian.router,
+    data_process.router,
+    settings_router.router,
+    backup.router,
+    project_files.router,
+    pdf_parser.router,
+):
+    app.include_router(_http_router, prefix="/api/v1", dependencies=_WRITE_GATE_DEPS)
 app.include_router(data_process_ws.router, prefix="/api/v1")
-app.include_router(project_files.router, prefix="/api/v1")
-app.include_router(pdf_parser.router, prefix="/api/v1")
 
 
 def _resolve_console_dist_dir() -> Path | None:
@@ -164,41 +179,60 @@ def _serve_console_file(request: Request, resource_path: str | None = None) -> R
 async def lifespan(app: FastAPI):
     """应用启动事件（Lifespan）."""
     settings.ensure_directories()
-    init_database()
 
-    from paper_plane_x_backend.services.app_settings import init_app_settings_repo
-
-    init_app_settings_repo()
-
-    db = get_db()
-    rows = db.fetchall("SELECT project_id FROM projects")
-    project_ids = [row["project_id"] for row in rows]
-    checked_count = get_project_file_manager().ensure_project_sandboxes(project_ids)
-    if checked_count:
-        logger.info("event=app.sandbox_dirs_checked count=%s", checked_count)
-
-    await start_worker_pool()
-    export_manager = ProjectExportManager(db, settings.data_dir / "exports")
-    await export_manager.start()
-    app.state.project_exports = export_manager
-    # 由应用生命周期管理后台解析，而不是由提交 PDF 的 HTTP 请求管理。
-    pdf_jobs = PdfJobs(settings.data_dir / "pdf-tasks")
-    await pdf_jobs.start()
-    app.state.pdf_jobs = pdf_jobs
-    logger.info(
-        "event=app.startup_completed log_file=%s",
-        (
-            str(get_active_log_file_path())
-            if get_active_log_file_path() is not None
-            else "disabled"
-        ),
-    )
+    worker_started = False
+    pdf_jobs: PdfJobs | None = None
+    export_manager: ProjectExportManager | None = None
+    backup_manager: BackupManager | None = None
     try:
+        init_database()
+
+        from paper_plane_x_backend.services.app_settings import init_app_settings_repo
+
+        init_app_settings_repo()
+
+        db = get_db()
+        rows = db.fetchall("SELECT project_id FROM projects")
+        project_ids = [row["project_id"] for row in rows]
+        checked_count = get_project_file_manager().ensure_project_sandboxes(project_ids)
+        if checked_count:
+            logger.info("event=app.sandbox_dirs_checked count=%s", checked_count)
+
+        await start_worker_pool()
+        worker_started = True
+
+        pdf_jobs = init_pdf_jobs()
+
+        export_manager = init_project_export_manager(db, settings.data_dir / "exports")
+        await export_manager.start()
+
+        backup_manager = init_backup_manager(
+            settings.data_dir,
+            get_project_file_manager().projects_root(),
+            gate=write_gate,
+        )
+        logger.info(
+            "event=app.startup_completed log_file=%s",
+            (
+                str(get_active_log_file_path())
+                if get_active_log_file_path() is not None
+                else "disabled"
+            ),
+        )
         yield
     finally:
-        await pdf_jobs.stop()
-        await export_manager.stop()
-        await stop_worker_pool()
+        for name, step in (
+            ("backup_manager", backup_manager.stop if backup_manager else None),
+            ("export_manager", export_manager.stop if export_manager else None),
+            ("worker_pool", stop_worker_pool if worker_started else None),
+            ("pdf_jobs", pdf_jobs.stop if pdf_jobs else None),
+        ):
+            if step is None:
+                continue
+            try:
+                await step()
+            except Exception:
+                logger.exception("event=app.shutdown_step_failed component=%s", name)
     logger.info("event=app.shutdown_completed")
 
 

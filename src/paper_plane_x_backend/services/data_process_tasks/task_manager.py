@@ -25,6 +25,7 @@ from paper_plane_x_backend.services.paper.processor import (
 )
 from paper_plane_x_backend.services.paper.repository import PaperRepository
 from paper_plane_x_backend.services.pdf_parser.factory import build_default_pdf_parser
+from paper_plane_x_backend.services.write_gate import write_gate
 
 logger = logging.getLogger(__name__)
 
@@ -296,114 +297,120 @@ class DataProcessTaskManager:
                 logger.info("event=task_manager.worker_stopped worker_id=%s", worker_id)
                 break
 
-            state = self._state_store.get(task.task_id)
-            if state is None:
+            try:
+                async with write_gate.write():
+                    await self._process_queue_item(worker_id, task)
+            finally:
                 queue.task_done()
-                continue
 
-            if task.task_id in self._cancel_requests:
-                state.status = DataProcessTaskStatus.CANCELED
-                state.finished_at = datetime.now()
-                self._cancel_requests.discard(task.task_id)
-                self._state_store.upsert(state)
-                logger.info(
-                    "event=task_manager.task_canceled_before_start worker_id=%s task_id=%s",
-                    worker_id,
-                    task.task_id,
-                )
-                await self._notify_status_change(state)
-                queue.task_done()
-                continue
+    async def _process_queue_item(
+        self, worker_id: int, task: DataProcessQueueTask
+    ) -> None:
+        state = self._state_store.get(task.task_id)
+        if state is None:
+            return
 
-            state.status = DataProcessTaskStatus.RUNNING
-            state.started_at = datetime.now()
+        if task.task_id in self._cancel_requests:
+            state.status = DataProcessTaskStatus.CANCELED
+            state.finished_at = datetime.now()
+            self._cancel_requests.discard(task.task_id)
             self._state_store.upsert(state)
             logger.info(
-                "event=task_manager.task_started worker_id=%s task_id=%s paper_id=%s",
+                "event=task_manager.task_canceled_before_start worker_id=%s task_id=%s",
+                worker_id,
+                task.task_id,
+            )
+            await self._notify_status_change(state)
+            return
+
+        state.status = DataProcessTaskStatus.RUNNING
+        state.started_at = datetime.now()
+        self._state_store.upsert(state)
+        logger.info(
+            "event=task_manager.task_started worker_id=%s task_id=%s paper_id=%s",
+            worker_id,
+            task.task_id,
+            task.paper_id,
+        )
+        job = asyncio.create_task(self._run_data_process_task(task))
+        self._running_jobs[task.task_id] = job
+        try:
+            await self._notify_status_change(state)
+            if task.task_id in self._cancel_requests:
+                job.cancel()
+            result = await asyncio.wait_for(job, timeout=self._task_max_seconds)
+            self._sync_trace_ids_from_result(state, result)
+            state.status = DataProcessTaskStatus.COMPLETED
+            state.finished_at = datetime.now()
+            logger.info(
+                "event=task_manager.task_completed worker_id=%s task_id=%s",
+                worker_id,
+                task.task_id,
+            )
+        except asyncio.TimeoutError:
+            state.status = DataProcessTaskStatus.FAILED
+            state.error = (
+                f"Task exceeded max execution time ({self._task_max_seconds:.1f}s)"
+            )
+            state.finished_at = datetime.now()
+            logger.warning(
+                "event=task_manager.task_timeout worker_id=%s task_id=%s timeout_seconds=%.1f",
+                worker_id,
+                task.task_id,
+                self._task_max_seconds,
+            )
+        except asyncio.CancelledError:
+            job.cancel()
+            await asyncio.gather(job, return_exceptions=True)
+            state.status = DataProcessTaskStatus.CANCELED
+            state.error = (
+                "Task canceled during server shutdown"
+                if self._stopping
+                else "Task canceled by user"
+            )
+            state.finished_at = datetime.now()
+            logger.info(
+                "event=task_manager.task_canceled_running worker_id=%s task_id=%s",
+                worker_id,
+                task.task_id,
+            )
+            worker = asyncio.current_task()
+            if self._stopping or (worker is not None and worker.cancelling()):
+                raise
+        except Exception as exc:
+            if isinstance(exc, PaperProcessorError):
+                state.extraction_trace_ids = list(exc.extraction_trace_ids)
+                state.analysis_trace_ids = list(exc.analysis_trace_ids)
+                state.extraction_fact_check_trace_ids = list(
+                    exc.extraction_fact_check_trace_ids
+                )
+                state.analysis_fact_check_trace_ids = list(
+                    exc.analysis_fact_check_trace_ids
+                )
+            state.status = DataProcessTaskStatus.FAILED
+            state.error = str(exc)
+            state.finished_at = datetime.now()
+            logger.exception(
+                "event=task_manager.task_failed worker_id=%s task_id=%s paper_id=%s error=%s",
                 worker_id,
                 task.task_id,
                 task.paper_id,
+                exc,
             )
-            job = asyncio.create_task(self._run_data_process_task(task))
-            self._running_jobs[task.task_id] = job
-            try:
-                await self._notify_status_change(state)
-                if task.task_id in self._cancel_requests:
-                    job.cancel()
-                result = await asyncio.wait_for(job, timeout=self._task_max_seconds)
-                self._sync_trace_ids_from_result(state, result)
-                state.status = DataProcessTaskStatus.COMPLETED
-                state.finished_at = datetime.now()
-                logger.info(
-                    "event=task_manager.task_completed worker_id=%s task_id=%s",
-                    worker_id,
-                    task.task_id,
-                )
-            except asyncio.TimeoutError:
-                state.status = DataProcessTaskStatus.FAILED
-                state.error = (
-                    f"Task exceeded max execution time ({self._task_max_seconds:.1f}s)"
-                )
-                state.finished_at = datetime.now()
-                logger.warning(
-                    "event=task_manager.task_timeout worker_id=%s task_id=%s timeout_seconds=%.1f",
-                    worker_id,
-                    task.task_id,
-                    self._task_max_seconds,
-                )
-            except asyncio.CancelledError:
-                job.cancel()
-                await asyncio.gather(job, return_exceptions=True)
-                state.status = DataProcessTaskStatus.CANCELED
-                state.error = (
-                    "Task canceled during server shutdown"
-                    if self._stopping
-                    else "Task canceled by user"
-                )
-                state.finished_at = datetime.now()
-                logger.info(
-                    "event=task_manager.task_canceled_running worker_id=%s task_id=%s",
-                    worker_id,
-                    task.task_id,
-                )
-                worker = asyncio.current_task()
-                if self._stopping or (worker is not None and worker.cancelling()):
-                    raise
-            except Exception as exc:
-                if isinstance(exc, PaperProcessorError):
-                    state.extraction_trace_ids = list(exc.extraction_trace_ids)
-                    state.analysis_trace_ids = list(exc.analysis_trace_ids)
-                    state.extraction_fact_check_trace_ids = list(
-                        exc.extraction_fact_check_trace_ids
+        finally:
+            self._state_store.upsert(state)
+            await self._notify_status_change(state)
+            self._running_jobs.pop(task.task_id, None)
+            self._cancel_requests.discard(task.task_id)
+            if task.cleanup_path and task.cleanup_path.exists():
+                try:
+                    task.cleanup_path.unlink()
+                except Exception as exc:
+                    logger.warning(
+                        "event=task_manager.cleanup_failed path=%s error=%s",
+                        task.cleanup_path,
+                        exc,
                     )
-                    state.analysis_fact_check_trace_ids = list(
-                        exc.analysis_fact_check_trace_ids
-                    )
-                state.status = DataProcessTaskStatus.FAILED
-                state.error = str(exc)
-                state.finished_at = datetime.now()
-                logger.exception(
-                    "event=task_manager.task_failed worker_id=%s task_id=%s paper_id=%s error=%s",
-                    worker_id,
-                    task.task_id,
-                    task.paper_id,
-                    exc,
-                )
-            finally:
-                self._state_store.upsert(state)
-                await self._notify_status_change(state)
-                self._running_jobs.pop(task.task_id, None)
-                self._cancel_requests.discard(task.task_id)
-                if task.cleanup_path and task.cleanup_path.exists():
-                    try:
-                        task.cleanup_path.unlink()
-                    except Exception as exc:
-                        logger.warning(
-                            "event=task_manager.cleanup_failed path=%s error=%s",
-                            task.cleanup_path,
-                            exc,
-                        )
-                queue.task_done()
 
     @staticmethod
     def _sync_trace_ids_from_result(

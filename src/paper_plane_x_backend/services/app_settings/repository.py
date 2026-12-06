@@ -8,6 +8,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
+import httpx
 import rtoml
 
 from paper_plane_x_backend.config import server_config
@@ -17,6 +18,7 @@ from paper_plane_x_backend.models.app_settings import (
     AppSettings,
     LLMProvider,
     PdfParserConfig,
+    WebDavBackupConfig,
 )
 
 logger = logging.getLogger(__name__)
@@ -176,6 +178,66 @@ class AppSettingsRepository:
 
     def update_pandoc(self, values: dict[str, Any]) -> AppSettings:
         return self._update_section("pandoc", values)
+
+    def get_backup(self) -> WebDavBackupConfig:
+        """获取 WebDAV 备份配置。"""
+        return self._settings.backup
+
+    def update_backup(
+        self,
+        *,
+        url: str,
+        username: str,
+        password: str | None = None,
+        concurrency: int = 3,
+    ) -> WebDavBackupConfig:
+        """校验并更新 WebDAV 备份配置到 app_settings.toml。"""
+        try:
+            parsed = httpx.URL(url.strip())
+        except (httpx.InvalidURL, ValueError) as exc:
+            raise AppSettingsRepositoryError(
+                "Enter a valid HTTPS WebDAV directory URL.",
+                error_code="invalid_url",
+            ) from exc
+        if (
+            parsed.scheme != "https"
+            or not parsed.host
+            or parsed.userinfo
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise AppSettingsRepositoryError(
+                "Enter an HTTPS WebDAV directory URL without credentials or a query.",
+                error_code="invalid_url",
+            )
+        canonical_url = str(
+            parsed.copy_with(raw_path=parsed.raw_path.rstrip(b"/") + b"/")
+        )
+        normalized_username = username.strip()
+
+        current = self._settings.backup
+        password_value = password or ""
+        if not password_value:
+            if not current.password or (current.url, current.username) != (
+                canonical_url,
+                normalized_username,
+            ):
+                raise AppSettingsRepositoryError(
+                    "Enter the password for this WebDAV connection.",
+                    error_code="password_required",
+                )
+            password_value = current.password
+
+        self._update_section(
+            "backup",
+            {
+                "url": canonical_url,
+                "username": normalized_username,
+                "password": password_value,
+                "concurrency": concurrency,
+            },
+        )
+        return self._settings.backup
 
     # ---- Agent LLM (nested section) ----
 

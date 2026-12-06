@@ -4,11 +4,14 @@ import asyncio
 import logging
 import sqlite3
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
+
+from anyio.to_thread import run_sync
 
 from paper_plane_x_backend.models.export_progress import ExportCanceled, ExportProgress
 from paper_plane_x_backend.schemas.api.project import ProjectExportRequest
@@ -17,11 +20,15 @@ from paper_plane_x_backend.schemas.api.project_exports import (
     ProjectExportPhase,
     ProjectExportStatus,
 )
+from paper_plane_x_backend.services.data_process_tasks.ws_manager import (
+    get_data_process_ws_manager,
+)
 from paper_plane_x_backend.services.database import Database
 from paper_plane_x_backend.services.orchestrators.project import ProjectOrchestrator
 from paper_plane_x_backend.services.project.activity import ProjectActivityStore
 from paper_plane_x_backend.services.project.files import ProjectFileManager
 from paper_plane_x_backend.services.project.repository import ProjectRepository
+from paper_plane_x_backend.services.write_gate import write_gate
 
 logger = logging.getLogger(__name__)
 
@@ -241,8 +248,21 @@ class ProjectExportManager:
         self._worker: asyncio.Task[None] | None = None
         self._cleanup: asyncio.Task[None] | None = None
         self._stopping = threading.Event()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._last_ws_emit = 0.0
+
+    def _emit_ws(self, export_id: str, *, force: bool = True) -> None:
+        now = time.monotonic()
+        if not force and now - self._last_ws_emit < 0.15:
+            return
+        record = self.repo.get(export_id)
+        if record is None:
+            return
+        self._last_ws_emit = now
+        get_data_process_ws_manager().schedule_export_update(record.job, self._loop)
 
     async def start(self) -> None:
+        self._loop = asyncio.get_running_loop()
         self.root.mkdir(parents=True, exist_ok=True)
         self.repo.fail_interrupted()
         for partial in self.root.glob("exp-*.partial"):
@@ -272,6 +292,12 @@ class ProjectExportManager:
     ) -> ProjectExportJob:
         job = self.repo.create(project_id, options)
         self._queue.put_nowait(job.export_id)
+        get_data_process_ws_manager().schedule_export_update(job, self._loop)
+        return job
+
+    def cancel(self, project_id: str, export_id: str) -> ProjectExportJob:
+        job = self.repo.request_cancel(project_id, export_id)
+        get_data_process_ws_manager().schedule_export_update(job, self._loop)
         return job
 
     def clean_expired(self) -> None:
@@ -284,7 +310,8 @@ class ProjectExportManager:
         while True:
             await asyncio.sleep(60)
             try:
-                await asyncio.to_thread(self.clean_expired)
+                async with write_gate.write():
+                    await run_sync(self.clean_expired)
             except (OSError, sqlite3.Error):
                 logger.exception("event=project.export_cleanup_failed")
 
@@ -295,7 +322,8 @@ class ProjectExportManager:
                 if export_id is None:
                     return
                 if not self._stopping.is_set():
-                    await asyncio.to_thread(self._pack, export_id)
+                    async with write_gate.write():
+                        await run_sync(self._pack, export_id)
             finally:
                 self._queue.task_done()
 
@@ -314,6 +342,14 @@ class ProjectExportManager:
                 or current.job.cancel_requested
             )
 
+        last_phase: list[str | None] = [None]
+
+        def _on_progress(progress: ExportProgress) -> None:
+            self.repo.update_progress(export_id, progress)
+            phase_changed = progress.phase != last_phase[0]
+            last_phase[0] = progress.phase
+            self._emit_ws(export_id, force=phase_changed)
+
         try:
             if canceled():
                 raise ExportCanceled()
@@ -326,9 +362,7 @@ class ProjectExportManager:
                 include_sandbox_files=record.options.include_sandbox_files,
                 output_path=partial,
                 activity_id=export_id,
-                on_progress=lambda progress: self.repo.update_progress(
-                    export_id, progress
-                ),
+                on_progress=_on_progress,
                 should_cancel=canceled,
             )
             if canceled():
@@ -340,25 +374,32 @@ class ProjectExportManager:
                 path=output,
                 download_name=name,
             )
+            self._emit_ws(export_id, force=True)
         except ExportCanceled:
             partial.unlink(missing_ok=True)
             output.unlink(missing_ok=True)
             interrupted = self._stopping.is_set()
             self.repo.finish(
                 export_id,
-                ProjectExportStatus.FAILED
-                if interrupted
-                else ProjectExportStatus.CANCELED,
-                error="Export interrupted by server shutdown; start a new export"
-                if interrupted
-                else None,
+                (
+                    ProjectExportStatus.FAILED
+                    if interrupted
+                    else ProjectExportStatus.CANCELED
+                ),
+                error=(
+                    "Export interrupted by server shutdown; start a new export"
+                    if interrupted
+                    else None
+                ),
             )
+            self._emit_ws(export_id, force=True)
         except Exception as exc:
             # Job execution is a resource boundary: persist an explicit failure
             # instead of killing the worker and stranding all queued jobs.
             partial.unlink(missing_ok=True)
             output.unlink(missing_ok=True)
             self.repo.finish(export_id, ProjectExportStatus.FAILED, error=str(exc))
+            self._emit_ws(export_id, force=True)
             logger.exception("event=project.export_failed export_id=%s", export_id)
 
 
@@ -371,3 +412,22 @@ def delete_project_exports(db: Database, project_id: str, root: Path) -> None:
     for row in rows:
         for extension in ("partial", "zip"):
             (root / f"{row['export_id']}.{extension}").unlink(missing_ok=True)
+
+
+_export_manager_instance: ProjectExportManager | None = None
+
+
+def init_project_export_manager(db: Database, root: Path) -> ProjectExportManager:
+    """初始化项目导出任务管理器单例。"""
+    global _export_manager_instance
+    _export_manager_instance = ProjectExportManager(db, root)
+    return _export_manager_instance
+
+
+def get_project_export_manager_service() -> ProjectExportManager:
+    """获取项目导出任务管理器单例。"""
+    if _export_manager_instance is None:
+        raise RuntimeError(
+            "ProjectExportManager not initialized. Call init_project_export_manager() first."
+        )
+    return _export_manager_instance

@@ -21,10 +21,7 @@ def create_pdf_parser(settings: AppSettings) -> PdfParser:
     config = settings.pdf_parser
     if config.type == PdfParserType.LOCAL_MINERU:
         local = config.local or LocalPdfParserConfig()
-        return LocalMinerUParser(
-            base_url=local.base_url,
-            output_dir=local.output_dir,
-        )
+        return LocalMinerUParser(base_url=local.base_url)
 
     if config.type == PdfParserType.CLOUD_MINERU:
         cloud = config.cloud or CloudPdfParserConfig()

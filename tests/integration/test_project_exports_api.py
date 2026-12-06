@@ -9,7 +9,10 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from paper_plane_x_backend.api.dependencies import get_database
+from paper_plane_x_backend.api.dependencies import (
+    get_database,
+    get_project_export_manager,
+)
 from paper_plane_x_backend.api.routers.project_exports import router
 from paper_plane_x_backend.schemas.api.project import ProjectExportRequest
 from paper_plane_x_backend.services.database import Database
@@ -28,8 +31,7 @@ def export_client(db: Database, tmp_path: Path):
     )
 
     @asynccontextmanager
-    async def lifespan(app: FastAPI):
-        app.state.project_exports = manager
+    async def lifespan(_app: FastAPI):
         await manager.start()
         try:
             yield
@@ -39,6 +41,7 @@ def export_client(db: Database, tmp_path: Path):
     app = FastAPI(lifespan=lifespan)
     app.include_router(router, prefix="/api/v1")
     app.dependency_overrides[get_database] = lambda: db
+    app.dependency_overrides[get_project_export_manager] = lambda: manager
     with TestClient(app) as client:
         yield client, project.project_id, manager
 

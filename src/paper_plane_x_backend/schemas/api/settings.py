@@ -2,7 +2,7 @@
 
 from typing import Any, Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from paper_plane_x_backend.models.app_settings import (
     DEFAULT_MAX_TOTAL_TOKENS,
@@ -10,6 +10,7 @@ from paper_plane_x_backend.models.app_settings import (
     PandocConfig,
     PdfParserConfig,
     PdfParserType,
+    WebDavBackupConfig,
 )
 
 
@@ -351,6 +352,45 @@ class PandocConfigUpdateRequest(BaseModel):
     )
     pdf_engine: str | None = Field(
         default=None, description="Pandoc PDF engine；传 null 自动选择可用引擎"
+    )
+
+
+class BackupSettingsResponse(BaseModel):
+    """WebDAV 备份连接配置响应（密码只写不读，仅返回是否已配置）。"""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    url: str = Field(default="", description="WebDAV 目标目录 HTTPS 地址")
+    username: str = Field(default="", description="WebDAV 账号用户名")
+    has_password: bool = Field(default=False, description="是否已保存密码")
+    concurrency: int = Field(
+        default=3, ge=1, le=8, description="WebDAV 增量文件上传并发数（1-8）"
+    )
+
+    @classmethod
+    def from_config(cls, config: WebDavBackupConfig) -> "BackupSettingsResponse":
+        return cls(
+            url=config.url,
+            username=config.username,
+            has_password=bool(config.password),
+            concurrency=config.concurrency,
+        )
+
+
+class BackupSettingsUpdate(BaseModel):
+    """更新 WebDAV 备份连接配置请求。"""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    url: str = Field(..., max_length=2048, description="WebDAV 目标目录 HTTPS 地址")
+    username: str = Field(
+        ..., min_length=1, max_length=512, description="WebDAV 账号用户名"
+    )
+    password: SecretStr | None = Field(
+        default=None, description="WebDAV 密码；留空时保留同地址同账号的已存密码"
+    )
+    concurrency: int = Field(
+        default=3, ge=1, le=8, description="WebDAV 增量文件上传并发数（1-8）"
     )
 
 

@@ -11,6 +11,13 @@ from paper_plane_x_backend.schemas.api.agent_trace import (
     AgentTraceResponse,
     AgentTraceStats,
 )
+from paper_plane_x_backend.schemas.api.backup import (
+    BackupFile,
+    BackupFileListResponse,
+    BackupJob,
+    BackupPhase,
+    BackupRunRequest,
+)
 from paper_plane_x_backend.schemas.api.common import ErrorResponse, MessageResponse
 from paper_plane_x_backend.schemas.api.data_process import (
     DataProcessManualUpdateRequest,
@@ -43,6 +50,9 @@ from paper_plane_x_backend.schemas.api.paper import (
 from paper_plane_x_backend.schemas.api.pdf_parse import (
     PdfParseImage,
     PdfParseResponse,
+    PdfTaskError,
+    PdfTaskReceipt,
+    PdfTaskStatus,
 )
 from paper_plane_x_backend.schemas.api.project import (
     ProjectCreateRequest,
@@ -73,6 +83,8 @@ from paper_plane_x_backend.schemas.api.settings import (
     AgentLLMConfigResponse,
     AgentLLMConfigUpdateRequest,
     AppSettingsResponse,
+    BackupSettingsResponse,
+    BackupSettingsUpdate,
     CloudPdfParserConfigResponse,
     CloudPdfParserConfigUpdateRequest,
     DataProcessConfigResponse,
@@ -103,6 +115,13 @@ __all__ = [
     "AgentTraceResponse",
     "AgentTraceStats",
     "AppSettingsResponse",
+    "BackupFile",
+    "BackupFileListResponse",
+    "BackupJob",
+    "BackupPhase",
+    "BackupRunRequest",
+    "BackupSettingsResponse",
+    "BackupSettingsUpdate",
     "CloudPdfParserConfigResponse",
     "CloudPdfParserConfigUpdateRequest",
     "DataProcessConfigResponse",
@@ -145,6 +164,9 @@ __all__ = [
     "PdfParseResponse",
     "PdfParserConfigResponse",
     "PdfParserConfigUpdateRequest",
+    "PdfTaskError",
+    "PdfTaskReceipt",
+    "PdfTaskStatus",
     "ProjectCreateRequest",
     "ProjectExportRequest",
     "ProjectFileContentResponse",
